@@ -2572,7 +2572,8 @@ function renderReceiptsTable() {
             <strong style="font-size:15px;">${headerLabel}</strong>
             <span class="muted" style="margin-left:auto;">${lineCount} item${lineCount === 1 ? "" : "s"} · ${r.totalQty} qty · ${money(r.totalValue)}</span>
           </button>
-          <button type="button" class="receipt-card-pdf" data-receipt-pdf="${escapeHtml(r.id)}" title="Download receipt PDF">PDF</button>
+          <button type="button" class="receipt-card-pdf" data-receipt-pdf="${escapeHtml(r.id)}" title="Download a formatted receipt PDF generated from this record">PDF</button>
+          ${r.poSource && r.poSource.fileBase64 ? `<button type="button" class="receipt-card-pdf" data-original-po="${escapeHtml(r.id)}" title="Download the original vendor PO/quote file that was imported" style="background:#166b46;">Original PO</button>` : ""}
         </div>
         ${body}
       </div>
@@ -2591,6 +2592,50 @@ function renderReceiptsTable() {
   container.querySelectorAll("button[data-receipt-pdf]").forEach(btn => {
     btn.addEventListener("click", () => downloadReceiptPdf(btn.dataset.receiptPdf));
   });
+
+  container.querySelectorAll("button[data-original-po]").forEach(btn => {
+    btn.addEventListener("click", () => downloadOriginalPOForReceipt(btn.dataset.originalPo));
+  });
+}
+
+// Download the original vendor PO file that was attached when this receipt
+// was created via the "Import from PO" flow.
+function downloadOriginalPOForReceipt(receiptId) {
+  const receipt = adminState.receipts.find(r => r.id === receiptId);
+  if (!receipt) {
+    showAdminMessage("Receipt not found.", true);
+    return;
+  }
+  if (!receipt.poSource || !receipt.poSource.fileBase64) {
+    showAdminMessage("No original PO file attached to this receipt.", true);
+    return;
+  }
+  try {
+    const dataUrl = receipt.poSource.fileBase64;
+    const commaIdx = dataUrl.indexOf(",");
+    const header = commaIdx >= 0 ? dataUrl.substring(0, commaIdx) : "";
+    const b64 = commaIdx >= 0 ? dataUrl.substring(commaIdx + 1) : dataUrl;
+    const mimeMatch = header.match(/data:([^;]+);/);
+    const mime = (mimeMatch && mimeMatch[1]) || receipt.poSource.fileType || "application/octet-stream";
+
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: mime });
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = receipt.poSource.filename || `vendor-po-${receipt.po || receipt.id}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showAdminMessage(`Downloaded: ${a.download}`, false);
+  } catch (err) {
+    console.error("Download original PO failed:", err);
+    showAdminMessage("Couldn't open the attached file: " + err.message, true);
+  }
 }
 
 // When parts change, re-render the line item rows so dropdowns are fresh
@@ -3000,6 +3045,741 @@ async function startAdmin() {
   attachAdminListeners();
 }
 
+// ===========================================================================
+// PO IMPORT — upload a supplier PO/quote, parse, stage, save as receipt
+// ===========================================================================
+
+// Configure pdf.js worker on load
+if (typeof pdfjsLib !== "undefined") {
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+}
+
+// Current in-progress import (null when nothing is loaded)
+// Shape: { fileName, fileType, fileBase64, metadata: {supplier, poNumber, date, total}, lines: [{include, qty, description, color, store, unitCost, totalCost, matchAction: 'match'|'create'|'skip', matchedPartId, newPartRackingType, newPartName}] }
+let currentPOImport = null;
+
+function setPOStatus(msg, kind) {
+  const el = qs("poImportStatus");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.className = kind === "error" ? "error" : kind === "success" ? "success" : "muted";
+}
+
+// --- File handling ---------------------------------------------------------
+
+async function handlePOImportFile(file) {
+  if (!file) return;
+  if (!requireAdminUser()) return;
+  resetPOImport(false);
+
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  setPOStatus(`Reading ${file.name}…`);
+
+  try {
+    if (file.size > 600 * 1024) {
+      throw new Error(`File is ${(file.size / 1024).toFixed(0)} KB — the attached original file must be under 600 KB so the receipt record stays under Firestore's 1 MB document limit. If the supplier sent a bigger PDF, try saving it as "optimized" from your PDF viewer first.`);
+    }
+    const base64 = await fileToBase64(file);
+
+    let parsed;
+    if (ext === "pdf") {
+      parsed = await parsePOFromPDF(file);
+    } else if (ext === "xlsx" || ext === "xls") {
+      parsed = await parsePOFromExcel(file);
+    } else if (ext === "csv") {
+      parsed = await parsePOFromCSV(file);
+    } else {
+      throw new Error(`Unsupported file type .${ext}. Use PDF, XLSX, or CSV.`);
+    }
+
+    if (!parsed.lines || parsed.lines.length === 0) {
+      throw new Error("No line items found. The parser couldn't match any recognizable PO lines in this file. You can still use the manual Record New Racking Received form below.");
+    }
+
+    currentPOImport = {
+      fileName: file.name,
+      fileType: file.type || `application/${ext}`,
+      fileBase64: base64,
+      metadata: parsed.metadata || {},
+      lines: parsed.lines.map(l => preparePOLine(l))
+    };
+
+    setPOStatus(`Parsed ${parsed.lines.length} line items from ${file.name}.`, "success");
+    renderPOStaging();
+  } catch (err) {
+    console.error("PO import failed:", err);
+    setPOStatus("Import failed: " + err.message, "error");
+  }
+}
+
+function preparePOLine(raw) {
+  const best = getBestPartMatch(raw.description, raw.color);
+  return {
+    include: true,
+    qty: Number(raw.qty) || 0,
+    description: String(raw.description || "").trim(),
+    color: raw.color || "",
+    store: raw.store || "",
+    unitCost: Number(raw.unitCost || (raw.totalCost && raw.qty ? raw.totalCost / raw.qty : 0)) || 0,
+    totalCost: Number(raw.totalCost || (raw.unitCost && raw.qty ? raw.unitCost * raw.qty : 0)) || 0,
+    matchAction: best ? "match" : "create",
+    matchedPartId: best ? best.id : "",
+    newPartRackingType: best ? best.rackingType : "",
+    newPartName: raw.description + (raw.color ? " (" + raw.color + ")" : "")
+  };
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("Failed to read file."));
+    reader.readAsDataURL(file);
+  });
+}
+
+// --- PDF parser ------------------------------------------------------------
+
+async function parsePOFromPDF(file) {
+  if (typeof pdfjsLib === "undefined") {
+    throw new Error("PDF library not loaded. Check your internet connection.");
+  }
+  const arrayBuffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+  let fullText = "";
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const content = await page.getTextContent();
+    const items = content.items;
+    if (!items.length) continue;
+    const lines = [];
+    let currentY = null;
+    let currentLine = [];
+    for (const it of items) {
+      const y = Math.round(it.transform[5]);
+      if (currentY === null || Math.abs(currentY - y) > 2) {
+        if (currentLine.length) lines.push(currentLine);
+        currentLine = [];
+        currentY = y;
+      }
+      currentLine.push(it.str);
+    }
+    if (currentLine.length) lines.push(currentLine);
+    fullText += lines.map(l => l.join(" ")).join("\n") + "\n";
+  }
+  return extractSunbeltStylePO(fullText);
+}
+
+function extractSunbeltStylePO(text) {
+  const metadata = {};
+  const supplierMatch = text.match(/dba\s+([\w\s&-]+?)(?:\s*\n|\s{2,}|[,•])/i);
+  if (supplierMatch) metadata.supplier = supplierMatch[1].trim();
+
+  const qm = text.match(/Quotation:?\s*([A-Z0-9][\w.\-]+)/i)
+          || text.match(/(?:P\.?O\.?|Purchase\s*Order)\s*#?:?\s*([A-Z0-9][\w.\-]+)/i)
+          || text.match(/Order\s*#?:?\s*([A-Z0-9][\w.\-]+)/i);
+  if (qm) metadata.poNumber = qm[1];
+
+  const dm = text.match(/(?:Issued|Date|Order\s*Date|PO\s*Date):\s*(\d{1,2}\/\d{1,2}\/\d{2,4})/i);
+  if (dm) metadata.date = isoDateFromUS(dm[1]);
+
+  // Must be $-prefixed total (skip weight-in-lbs columns)
+  const tm = text.match(/(?:Section\s*Total|Grand\s*Total|Order\s*Total|Total\s*\(?US\$?\)?)[^$\n]*\$([\d,]+\.\d{2})/i);
+  if (tm) metadata.total = Number(tm[1].replace(/,/g, ""));
+
+  const lineRegex = /^\s*\((\d+)\)\s*-\s*(.+?)\s+(Green|Galvanized|Black|Blue|Red|Yellow|Gray|Grey|Orange)\s+\$?([\d,]+\.\d{2})\s*$/i;
+  const storeHeaderRegex = /^\s*([A-Za-z.][A-Za-z0-9 .'\-]+?),\s*([A-Z]{2})\s*$/;
+  const stockRegex = /^\s*STOCK\s*$/i;
+
+  let currentStore = "";
+  const lines = [];
+  for (const raw of text.split("\n")) {
+    const l = raw.trimEnd();
+    if (stockRegex.test(l)) { currentStore = "STOCK"; continue; }
+    const sh = l.match(storeHeaderRegex);
+    if (sh && !/\$|\d{2,3}%|UPRIGHT|BEAM|CHANNEL|ARM/i.test(l)) {
+      currentStore = `${sh[1].trim()}, ${sh[2]}`;
+      continue;
+    }
+    const m = l.match(lineRegex);
+    if (m) {
+      const qty = parseInt(m[1], 10);
+      const totalCost = parseFloat(m[4].replace(/,/g, ""));
+      lines.push({
+        qty,
+        description: m[2].trim(),
+        color: m[3],
+        store: currentStore,
+        unitCost: qty ? +(totalCost / qty).toFixed(2) : 0,
+        totalCost
+      });
+    }
+  }
+  return { metadata, lines };
+}
+
+function isoDateFromUS(s) {
+  const parts = s.split("/").map(n => n.trim());
+  if (parts.length !== 3) return s;
+  const [mo, da, yr] = parts;
+  const y = yr.length === 2 ? "20" + yr : yr;
+  return `${y}-${mo.padStart(2, "0")}-${da.padStart(2, "0")}`;
+}
+
+// --- Excel / CSV parsers ---------------------------------------------------
+
+async function parsePOFromExcel(file) {
+  if (typeof XLSX === "undefined") throw new Error("Excel library not loaded.");
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: "array" });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
+  return extractFromSpreadsheetRows(rows);
+}
+
+async function parsePOFromCSV(file) {
+  if (typeof XLSX === "undefined") throw new Error("CSV library not loaded.");
+  const text = await file.text();
+  const wb = XLSX.read(text, { type: "string" });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
+  return extractFromSpreadsheetRows(rows);
+}
+
+function extractFromSpreadsheetRows(rows) {
+  if (!rows.length) return { metadata: {}, lines: [] };
+
+  const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const firstKeys = Object.keys(rows[0]);
+  const colMap = {};
+  for (const key of firstKeys) {
+    const n = norm(key);
+    if (/qty|quantity|count/.test(n)) colMap.qty = key;
+    else if (/^(desc|description|item|part|name|product)$/.test(n) || /description/.test(n)) {
+      if (!colMap.description) colMap.description = key;
+    }
+    else if (/color|colour|finish/.test(n)) colMap.color = key;
+    else if (/store|location|dest|ship/.test(n)) colMap.store = key;
+    else if (/unit.*cost|unit.*price|costeach|priceeach|rate/.test(n)) colMap.unitCost = key;
+    else if (/total|extended|ext|amount|linetotal/.test(n)) colMap.totalCost = key;
+    else if (/cost|price/.test(n) && !colMap.unitCost) colMap.unitCost = key;
+  }
+
+  const lines = [];
+  for (const r of rows) {
+    const qty = Number(String(r[colMap.qty] || "").replace(/[^0-9.-]/g, ""));
+    if (!qty || qty <= 0) continue;
+    const desc = String(r[colMap.description] || "").trim();
+    if (!desc) continue;
+    const parseMoney = v => Number(String(v || "").replace(/[^0-9.-]/g, "")) || 0;
+    const unitCost = parseMoney(r[colMap.unitCost]);
+    const totalCost = parseMoney(r[colMap.totalCost]) || unitCost * qty;
+    lines.push({
+      qty,
+      description: desc,
+      color: String(r[colMap.color] || "").trim(),
+      store: String(r[colMap.store] || "").trim(),
+      unitCost: unitCost || (qty ? +(totalCost / qty).toFixed(2) : 0),
+      totalCost
+    });
+  }
+  return { metadata: {}, lines };
+}
+
+// --- Fuzzy part matching ---------------------------------------------------
+
+function fuzzyScoreMatch(a, b) {
+  const norm = s => String(s).toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+  const A = new Set(norm(a).split(" ").filter(w => w.length > 1));
+  const B = new Set(norm(b).split(" ").filter(w => w.length > 1));
+  if (!A.size || !B.size) return 0;
+  let overlap = 0;
+  A.forEach(w => { if (B.has(w)) overlap++; });
+  return overlap / Math.max(A.size, B.size);
+}
+
+function getBestPartMatch(description, color) {
+  const desc = color ? `${description} ${color}` : description;
+  let best = null, bestScore = 0;
+  for (const p of (adminState.parts || [])) {
+    const score = fuzzyScoreMatch(desc, p.name || "");
+    if (score > bestScore && score >= 0.5) {
+      bestScore = score;
+      best = p;
+    }
+  }
+  return best;
+}
+
+function rankedPartsForLine(description, color) {
+  const desc = color ? `${description} ${color}` : description;
+  return (adminState.parts || [])
+    .map(p => ({ part: p, score: fuzzyScoreMatch(desc, p.name || "") }))
+    .sort((a, b) => b.score - a.score)
+    .map(x => x.part);
+}
+
+// --- Staging UI ------------------------------------------------------------
+
+function renderPOStaging() {
+  const host = qs("poImportStaging");
+  if (!host || !currentPOImport) return;
+  host.hidden = false;
+
+  const meta = currentPOImport.metadata || {};
+  const lines = currentPOImport.lines;
+  const included = lines.filter(l => l.include);
+  const totalQty = included.reduce((s, l) => s + l.qty, 0);
+  const totalValue = included.reduce((s, l) => s + l.totalCost, 0);
+  const matchedCount = included.filter(l => l.matchAction === "match").length;
+  const createCount = included.filter(l => l.matchAction === "create").length;
+  const skipCount = lines.length - included.length;
+
+  host.innerHTML = `
+    <h3 style="margin-top:14px;">Review &amp; Save Receipt</h3>
+    <p class="muted" style="margin-top:0;">Original file: <strong>${escapeHtml(currentPOImport.fileName)}</strong> — will be attached to the saved receipt.</p>
+
+    <div class="po-staging-meta">
+      <label>Date Received
+        <input id="poStageDate" type="date" value="${escapeHtml(meta.date || new Date().toISOString().slice(0,10))}">
+      </label>
+      <label>Supplier
+        <input id="poStageSupplier" type="text" value="${escapeHtml(meta.supplier || "")}">
+      </label>
+      <label>PO / Quote #
+        <input id="poStagePO" type="text" value="${escapeHtml(meta.poNumber || "")}">
+      </label>
+      <label>Notes (optional)
+        <input id="poStageNotes" type="text" placeholder="Anything to add to this receipt record">
+      </label>
+    </div>
+
+    ${meta.total ? `<div class="po-staging-summary">PO stated total: <strong>${money(meta.total)}</strong> — the sum of your included lines should match this.</div>` : ""}
+
+    <div class="po-staging-toolbar">
+      <span><strong>${lines.length}</strong> parsed · <strong>${included.length}</strong> included · ${matchedCount} match / ${createCount} new / ${skipCount} skipped</span>
+      <button type="button" class="secondary" id="poStageSelectAll">Include all</button>
+      <button type="button" class="secondary" id="poStageSelectNone">Exclude all</button>
+    </div>
+
+    <div class="po-staging-wrap">
+      <table class="po-staging-table">
+        <thead>
+          <tr>
+            <th class="col-include">✓</th>
+            <th class="col-qty">Qty</th>
+            <th>Description (from PO)</th>
+            <th class="col-store">Destination</th>
+            <th class="col-cost">Unit $</th>
+            <th class="col-cost">Total $</th>
+            <th class="col-match">Match / Create / Skip</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${lines.map((l, i) => renderPOStagingRow(l, i)).join("")}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="po-staging-footer">
+      <div class="totals">
+        Included: <strong>${included.length}</strong> lines · <strong>${totalQty}</strong> units · <strong>${money(totalValue)}</strong>
+      </div>
+      <div>
+        <button type="button" class="secondary" id="poStageCancel">Cancel Import</button>
+        <button type="button" id="poStageCommit">Save Receipt &amp; Update Inventory</button>
+      </div>
+    </div>
+  `;
+
+  wirePOStagingEvents();
+}
+
+function renderPOStagingRow(line, i) {
+  const rankedParts = rankedPartsForLine(line.description, line.color);
+  const matchOptions = rankedParts.map(p =>
+    `<option value="${escapeHtml(p.id)}"${p.id === line.matchedPartId ? " selected" : ""}>${escapeHtml(p.name)}${p.rackingType ? ` [${escapeHtml(p.rackingType)}]` : ""}</option>`
+  ).join("");
+
+  const rackingTypes = [...new Set((adminState.parts || []).map(p => p.rackingType).filter(Boolean))].sort();
+  const rtOptions = rackingTypes.map(t =>
+    `<option value="${escapeHtml(t)}"${t === line.newPartRackingType ? " selected" : ""}>${escapeHtml(t)}</option>`
+  ).join("");
+
+  let actionUI = "";
+  if (line.matchAction === "match") {
+    actionUI = `
+      <select class="po-row-matched-part">
+        <option value="">— Pick existing part —</option>
+        ${matchOptions}
+      </select>`;
+  } else if (line.matchAction === "create") {
+    actionUI = `
+      <div class="po-new-part-inline">
+        <div class="pnf-row">
+          <label>Type:
+            <select class="po-row-new-type">
+              <option value="">—</option>
+              ${rtOptions}
+            </select>
+          </label>
+          <label style="flex:1;">Name:
+            <input type="text" class="po-row-new-name" value="${escapeHtml(line.newPartName)}">
+          </label>
+        </div>
+      </div>`;
+  } else {
+    actionUI = `<span class="muted" style="font-size:11px;">Line will be skipped.</span>`;
+  }
+
+  return `
+    <tr class="${line.include ? "" : "excluded"}" data-po-line="${i}">
+      <td class="col-include"><input type="checkbox" class="po-row-include" ${line.include ? "checked" : ""}></td>
+      <td class="col-qty"><input type="number" class="po-row-qty" min="1" step="1" value="${line.qty}"></td>
+      <td>
+        <div style="font-weight:600;">${escapeHtml(line.description)}</div>
+        <div class="muted" style="font-size:11px;">${line.color ? `Color: ${escapeHtml(line.color)}` : ""}</div>
+      </td>
+      <td class="col-store"><input type="text" class="po-row-store" value="${escapeHtml(line.store)}"></td>
+      <td class="col-cost"><input type="number" class="po-row-unit-cost" min="0" step="0.01" value="${line.unitCost}"></td>
+      <td class="col-cost"><strong>${money(line.totalCost)}</strong></td>
+      <td class="col-match">
+        <select class="po-row-action" style="width:100%;margin-bottom:4px;">
+          <option value="match"${line.matchAction === "match" ? " selected" : ""}>Match existing part</option>
+          <option value="create"${line.matchAction === "create" ? " selected" : ""}>+ Create new part</option>
+          <option value="skip"${line.matchAction === "skip" ? " selected" : ""}>Skip this line</option>
+        </select>
+        ${actionUI}
+      </td>
+    </tr>
+  `;
+}
+
+function wirePOStagingEvents() {
+  const host = qs("poImportStaging");
+  if (!host) return;
+
+  qs("poStageSelectAll").addEventListener("click", () => {
+    currentPOImport.lines.forEach(l => l.include = true);
+    renderPOStaging();
+  });
+  qs("poStageSelectNone").addEventListener("click", () => {
+    currentPOImport.lines.forEach(l => l.include = false);
+    renderPOStaging();
+  });
+  qs("poStageCancel").addEventListener("click", () => {
+    if (confirm("Cancel this import? Nothing will be saved.")) resetPOImport(true);
+  });
+  qs("poStageCommit").addEventListener("click", commitPOReceipt);
+
+  host.querySelectorAll("tr[data-po-line]").forEach(tr => {
+    const i = Number(tr.dataset.poLine);
+    const row = currentPOImport.lines[i];
+
+    tr.querySelector(".po-row-include").addEventListener("change", e => {
+      row.include = e.target.checked;
+      renderPOStaging();
+    });
+    tr.querySelector(".po-row-qty").addEventListener("input", e => {
+      row.qty = Number(e.target.value) || 0;
+      row.totalCost = +(row.unitCost * row.qty).toFixed(2);
+      renderPOStaging();
+    });
+    tr.querySelector(".po-row-unit-cost").addEventListener("input", e => {
+      row.unitCost = Number(e.target.value) || 0;
+      row.totalCost = +(row.unitCost * row.qty).toFixed(2);
+      renderPOStaging();
+    });
+    tr.querySelector(".po-row-store").addEventListener("input", e => {
+      row.store = e.target.value;
+    });
+    tr.querySelector(".po-row-action").addEventListener("change", e => {
+      row.matchAction = e.target.value;
+      renderPOStaging();
+    });
+    const matchSel = tr.querySelector(".po-row-matched-part");
+    if (matchSel) matchSel.addEventListener("change", e => {
+      row.matchedPartId = e.target.value;
+      const picked = adminState.parts.find(p => p.id === e.target.value);
+      if (picked) row.newPartRackingType = picked.rackingType || "";
+    });
+    const typeSel = tr.querySelector(".po-row-new-type");
+    if (typeSel) typeSel.addEventListener("change", e => {
+      row.newPartRackingType = e.target.value;
+    });
+    const nameInp = tr.querySelector(".po-row-new-name");
+    if (nameInp) nameInp.addEventListener("input", e => {
+      row.newPartName = e.target.value;
+    });
+  });
+}
+
+// --- Commit (save) ---------------------------------------------------------
+
+async function commitPOReceipt() {
+  if (!currentPOImport) return;
+  if (!requireAdminUser()) return;
+
+  const date = qs("poStageDate").value;
+  const supplier = qs("poStageSupplier").value.trim();
+  const po = qs("poStagePO").value.trim();
+  const notes = qs("poStageNotes").value.trim();
+
+  if (!date) return showAdminMessage("Please enter the receipt date.", true);
+
+  const included = currentPOImport.lines.filter(l => l.include && l.matchAction !== "skip");
+  if (!included.length) return showAdminMessage("No lines selected. Include at least one line.", true);
+
+  for (let i = 0; i < included.length; i++) {
+    const l = included[i];
+    if (!l.qty || l.qty <= 0) return showAdminMessage(`Line "${l.description}": quantity must be greater than zero.`, true);
+    if (!l.unitCost || l.unitCost <= 0) return showAdminMessage(`Line "${l.description}": unit cost must be greater than zero.`, true);
+    if (l.matchAction === "match" && !l.matchedPartId) {
+      return showAdminMessage(`Line "${l.description}": pick a part to match, create a new part, or skip.`, true);
+    }
+    if (l.matchAction === "create") {
+      if (!l.newPartRackingType) return showAdminMessage(`Line "${l.description}": pick a racking type for the new part.`, true);
+      if (!l.newPartName || !l.newPartName.trim()) return showAdminMessage(`Line "${l.description}": enter a name for the new part.`, true);
+    }
+  }
+
+  const seenPartIds = new Set();
+  for (const l of included.filter(x => x.matchAction === "match")) {
+    if (seenPartIds.has(l.matchedPartId)) {
+      const p = adminState.parts.find(p => p.id === l.matchedPartId);
+      return showAdminMessage(`Part "${p ? p.name : l.matchedPartId}" matches more than one line. Change one of them to a different part, skip it, or edit the PO to combine them.`, true);
+    }
+    seenPartIds.add(l.matchedPartId);
+  }
+
+  const totalQty = included.reduce((s, l) => s + l.qty, 0);
+  const totalValue = included.reduce((s, l) => s + l.totalCost, 0);
+  const matchCnt = included.filter(l => l.matchAction === "match").length;
+  const createCnt = included.filter(l => l.matchAction === "create").length;
+
+  const confirmMsg = [
+    `Save receipt from ${currentPOImport.fileName}?`,
+    ``,
+    `Supplier: ${supplier || "(none)"}`,
+    `PO #: ${po || "(none)"}`,
+    `Date: ${date}`,
+    ``,
+    `${included.length} line items — ${matchCnt} will bump existing parts, ${createCnt} will create new parts.`,
+    `Total: ${totalQty} units, ${money(totalValue)}`,
+    ``,
+    `This will update inventory immediately.`
+  ].join("\n");
+  if (!confirm(confirmMsg)) return;
+
+  const btn = qs("poStageCommit");
+  const user = getAdminUser();
+  btn.disabled = true;
+  btn.textContent = "Saving…";
+
+  try {
+    const receiptRef = db.collection("receipts").doc();
+    const receiptId = receiptRef.id;
+    const createLines = included.filter(l => l.matchAction === "create");
+    const createPartRefs = createLines.map(() => db.collection("parts").doc());
+
+    await db.runTransaction(async tx => {
+      const matchLines = included.filter(l => l.matchAction === "match");
+      const matchRefs = matchLines.map(l => db.collection("parts").doc(l.matchedPartId));
+      const matchDocs = await Promise.all(matchRefs.map(r => tx.get(r)));
+      for (let i = 0; i < matchDocs.length; i++) {
+        if (!matchDocs[i].exists) throw new Error(`Part ${matchLines[i].description} no longer exists in inventory.`);
+      }
+
+      const now = firebase.firestore.FieldValue.serverTimestamp();
+      const lineItemsForDoc = [];
+      let docQty = 0, docValue = 0;
+
+      for (let i = 0; i < matchLines.length; i++) {
+        const l = matchLines[i];
+        const data = matchDocs[i].data();
+        const beforeQty = Number(data.currentQuantity || 0);
+        const beforeCost = Number(data.costEach || 0);
+        const costChanged = Math.abs(l.unitCost - beforeCost) > 0.001;
+
+        tx.update(matchRefs[i], {
+          currentQuantity: beforeQty + l.qty,
+          costEach: l.unitCost,
+          updatedAt: now
+        });
+
+        tx.set(db.collection("inventory_movements").doc(), {
+          timestamp: now,
+          type: "RECEIPT",
+          partId: l.matchedPartId,
+          partName: data.name || "",
+          rackingType: data.rackingType || "",
+          quantityChange: l.qty,
+          beforeQuantity: beforeQty,
+          afterQuantity: beforeQty + l.qty,
+          user,
+          details: { receiptId, supplier, po, costEach: l.unitCost, previousCost: beforeCost, importedFromPO: true, poStore: l.store }
+        });
+
+        lineItemsForDoc.push({
+          partId: l.matchedPartId,
+          partName: data.name || "",
+          rackingType: data.rackingType || "",
+          qtyReceived: l.qty,
+          costEach: l.unitCost,
+          previousCost: beforeCost,
+          costChanged,
+          previousQuantity: beforeQty,
+          newQuantity: beforeQty + l.qty,
+          lineTotal: l.totalCost,
+          createdPart: false,
+          poStore: l.store,
+          poDescription: l.description,
+          poColor: l.color
+        });
+        docQty += l.qty;
+        docValue += l.totalCost;
+      }
+
+      for (let i = 0; i < createLines.length; i++) {
+        const l = createLines[i];
+        const partRef = createPartRefs[i];
+        tx.set(partRef, {
+          name: l.newPartName.trim(),
+          rackingType: l.newPartRackingType,
+          startingQuantity: l.qty,
+          currentQuantity: l.qty,
+          costEach: l.unitCost,
+          lowStockThreshold: 0,
+          createdAt: now,
+          updatedAt: now,
+          createdByImport: true
+        });
+
+        tx.set(db.collection("inventory_movements").doc(), {
+          timestamp: now,
+          type: "RECEIPT_NEW_PART",
+          partId: partRef.id,
+          partName: l.newPartName,
+          rackingType: l.newPartRackingType,
+          quantityChange: l.qty,
+          beforeQuantity: 0,
+          afterQuantity: l.qty,
+          user,
+          details: { receiptId, supplier, po, costEach: l.unitCost, importedFromPO: true, poStore: l.store }
+        });
+
+        lineItemsForDoc.push({
+          partId: partRef.id,
+          partName: l.newPartName,
+          rackingType: l.newPartRackingType,
+          qtyReceived: l.qty,
+          costEach: l.unitCost,
+          previousCost: 0,
+          costChanged: false,
+          previousQuantity: 0,
+          newQuantity: l.qty,
+          lineTotal: l.totalCost,
+          createdPart: true,
+          poStore: l.store,
+          poDescription: l.description,
+          poColor: l.color
+        });
+        docQty += l.qty;
+        docValue += l.totalCost;
+      }
+
+      tx.set(receiptRef, {
+        receiptId,
+        date,
+        supplier,
+        po,
+        notes,
+        lineItems: lineItemsForDoc,
+        totalQty: docQty,
+        totalValue: docValue,
+        recordedBy: user,
+        createdAt: now,
+        importedFromPO: true,
+        poSource: {
+          filename: currentPOImport.fileName,
+          fileType: currentPOImport.fileType,
+          fileBase64: currentPOImport.fileBase64
+        },
+        poMetadata: currentPOImport.metadata || {}
+      });
+
+      tx.set(db.collection("audit_log").doc(), {
+        timestamp: now,
+        action: "IMPORT_PO_RECEIPT",
+        target: receiptId,
+        user,
+        details: {
+          supplier, po, date,
+          lineCount: lineItemsForDoc.length,
+          totalQty: docQty,
+          totalValue: docValue,
+          fileName: currentPOImport.fileName,
+          matchedCount: matchLines.length,
+          createdCount: createLines.length
+        }
+      });
+    });
+
+    showAdminMessage(`Receipt saved from ${currentPOImport.fileName} — ${included.length} lines, ${totalQty} units, ${money(totalValue)}.`, false);
+    resetPOImport(true);
+  } catch (err) {
+    console.error("PO commit failed:", err);
+    showAdminMessage("Save failed: " + err.message, true);
+    btn.disabled = false;
+    btn.textContent = "Save Receipt & Update Inventory";
+  }
+}
+
+function resetPOImport(alsoClearFile) {
+  currentPOImport = null;
+  const staging = qs("poImportStaging");
+  if (staging) { staging.innerHTML = ""; staging.hidden = true; }
+  if (alsoClearFile) {
+    const input = qs("poImportFileInput");
+    if (input) input.value = "";
+    setPOStatus("");
+  }
+}
+
+// --- Wiring ----------------------------------------------------------------
+
+function wirePOImport() {
+  const input = qs("poImportFileInput");
+  const zone = qs("poDropzone");
+  if (!input || !zone) return;
+
+  input.addEventListener("change", e => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handlePOImportFile(file);
+  });
+
+  ["dragenter", "dragover"].forEach(evt => {
+    zone.addEventListener(evt, e => {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.add("drag-over");
+    });
+  });
+  ["dragleave", "drop"].forEach(evt => {
+    zone.addEventListener(evt, e => {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.remove("drag-over");
+    });
+  });
+  zone.addEventListener("drop", e => {
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handlePOImportFile(file);
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   startAdmin();
+  wirePOImport();
 });
