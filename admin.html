@@ -36,7 +36,11 @@
     .po-staging-table th, .po-staging-table td { padding: 6px 8px; border-bottom: 1px solid #eee; vertical-align: middle; }
     .po-staging-table thead th { background: #f4faf7; color: #0f3a2a; font-weight: 600; text-align: left; font-size: 11px; text-transform: uppercase; position: sticky; top: 0; z-index: 1; }
     .po-staging-table tbody tr.excluded { opacity: 0.4; background: #f9f9f9; }
-    .po-staging-table tbody tr.excluded input, .po-staging-table tbody tr.excluded select { pointer-events: none; }
+    /* Dim and disable edit fields on excluded rows BUT keep the include checkbox
+       interactive so the user can re-check it. */
+    .po-staging-table tbody tr.excluded input:not(.po-row-include),
+    .po-staging-table tbody tr.excluded select { pointer-events: none; }
+    .po-staging-table tbody tr.excluded .po-row-include { opacity: 1; }
     .po-staging-table input[type="number"], .po-staging-table input[type="text"], .po-staging-table select { width: 100%; padding: 3px 6px; border: 1px solid #ccc; border-radius: 3px; font-size: 12px; box-sizing: border-box; }
     .po-staging-table .col-include { width: 36px; text-align: center; }
     .po-staging-table .col-qty { width: 56px; }
