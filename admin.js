@@ -3176,17 +3176,39 @@ function extractSunbeltStylePO(text) {
   const supplierMatch = text.match(/dba\s+([\w\s&-]+?)(?:\s*\n|\s{2,}|[,•])/i);
   if (supplierMatch) metadata.supplier = supplierMatch[1].trim();
 
-  const qm = text.match(/Quotation:?\s*([A-Z0-9][\w.\-]+)/i)
-          || text.match(/(?:P\.?O\.?|Purchase\s*Order)\s*#?:?\s*([A-Z0-9][\w.\-]+)/i)
-          || text.match(/Order\s*#?:?\s*([A-Z0-9][\w.\-]+)/i);
-  if (qm) metadata.poNumber = qm[1];
+  // PO/Quote number — pdf.js often scrambles label/value across lines, so match
+  // distinctive formats directly first, then fall back to label-based matching.
+  // Sunbelt pattern: Q26-20336.00 (letter(s), 2+ digits, dash, digits, optional .NN)
+  const qDistinctive = text.match(/\b([A-Z]{1,3}\d{2,}[-\d][\w]*(?:\.\d{2})?)\b/);
+  const qLabeled = text.match(/(?:Quotation|Quote|Purchase\s*Order|P\.?O\.?)[\s:#]{0,8}([A-Z]{1,5}[-\d][\w.\-]{3,})/i);
+  // Prefer the labeled match if it found something that looks PO-numbery;
+  // otherwise use the distinctive pattern anywhere in the doc.
+  if (qLabeled && /\d/.test(qLabeled[1])) metadata.poNumber = qLabeled[1];
+  else if (qDistinctive && /\d/.test(qDistinctive[1]) && qDistinctive[1].length > 4) metadata.poNumber = qDistinctive[1];
 
-  const dm = text.match(/(?:Issued|Date|Order\s*Date|PO\s*Date):\s*(\d{1,2}\/\d{1,2}\/\d{2,4})/i);
-  if (dm) metadata.date = isoDateFromUS(dm[1]);
+  // Date — long-form dates are most reliable because they can't be confused
+  // with other numbers. Fall back to M/D/YYYY near "Issued" (either side, since
+  // pdf.js may put the date before OR after the label).
+  const months = "January|February|March|April|May|June|July|August|September|October|November|December";
+  const dLong = text.match(new RegExp(`\\b(${months})\\s+(\\d{1,2}),?\\s+(\\d{4})\\b`, "i"));
+  if (dLong) {
+    const monthIdx = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"]
+      .indexOf(dLong[1].toLowerCase().substring(0,3)) + 1;
+    metadata.date = `${dLong[3]}-${String(monthIdx).padStart(2,"0")}-${dLong[2].padStart(2,"0")}`;
+  } else {
+    // Try date BEFORE "Issued:" first (pdf.js order), then AFTER
+    const dBefore = text.match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s*Issued:?/i);
+    const dAfter = text.match(/(?:Issued|Order\s*Date|PO\s*Date):\s*(\d{1,2}\/\d{1,2}\/\d{2,4})/i);
+    if (dBefore) metadata.date = isoDateFromUS(dBefore[1]);
+    else if (dAfter) metadata.date = isoDateFromUS(dAfter[1]);
+  }
 
-  // Must be $-prefixed total (skip weight-in-lbs columns)
-  const tm = text.match(/(?:Section\s*Total|Grand\s*Total|Order\s*Total|Total\s*\(?US\$?\)?)[^$\n]*\$([\d,]+\.\d{2})/i);
-  if (tm) metadata.total = Number(tm[1].replace(/,/g, ""));
+  // Grand/section total — pdf.js may put the $ amount BEFORE or AFTER the label.
+  // Must be $-prefixed so we don't accidentally grab weight-in-lbs values.
+  const tBefore = text.match(/\$([\d,]+\.\d{2})[^$\n]{0,40}(?:Section\s*Total|Grand\s*Total|Order\s*Total)/i);
+  const tAfter = text.match(/(?:Section\s*Total|Grand\s*Total|Order\s*Total)[^$\n]{0,40}\$([\d,]+\.\d{2})/i);
+  if (tBefore) metadata.total = Number(tBefore[1].replace(/,/g, ""));
+  else if (tAfter) metadata.total = Number(tAfter[1].replace(/,/g, ""));
 
   const lineRegex = /^\s*\((\d+)\)\s*-\s*(.+?)\s+(Green|Galvanized|Black|Blue|Red|Yellow|Gray|Grey|Orange)\s+\$?([\d,]+\.\d{2})\s*$/i;
   const storeHeaderRegex = /^\s*([A-Za-z.][A-Za-z0-9 .'\-]+?),\s*([A-Z]{2})\s*$/;
@@ -3329,7 +3351,8 @@ function renderPOStaging() {
 
   const meta = currentPOImport.metadata || {};
   const lines = currentPOImport.lines;
-  const included = lines.filter(l => l.include);
+  // "Included" for save purposes = checkbox ON and action !== "skip"
+  const included = lines.filter(l => l.include && l.matchAction !== "skip");
   const totalQty = included.reduce((s, l) => s + l.qty, 0);
   const totalValue = included.reduce((s, l) => s + l.totalCost, 0);
   const matchedCount = included.filter(l => l.matchAction === "match").length;
@@ -3456,17 +3479,145 @@ function renderPOStagingRow(line, i) {
   `;
 }
 
+// Update just the toolbar summary line + footer totals, without rebuilding rows.
+// Called after any change that affects counts/totals but doesn't change row structure.
+function updatePOStagingTotals() {
+  if (!currentPOImport) return;
+  const lines = currentPOImport.lines;
+  // "Included" for save purposes = checkbox ON and action !== "skip"
+  const toBeSaved = lines.filter(l => l.include && l.matchAction !== "skip");
+  const totalQty = toBeSaved.reduce((s, l) => s + l.qty, 0);
+  const totalValue = toBeSaved.reduce((s, l) => s + l.totalCost, 0);
+  const matchedCount = toBeSaved.filter(l => l.matchAction === "match").length;
+  const createCount = toBeSaved.filter(l => l.matchAction === "create").length;
+  const skipCount = lines.length - toBeSaved.length;
+  const included = toBeSaved; // keep name for backwards clarity
+
+  const toolbarSpan = document.querySelector(".po-staging-toolbar span");
+  if (toolbarSpan) {
+    toolbarSpan.innerHTML =
+      `<strong>${lines.length}</strong> parsed · ` +
+      `<strong>${included.length}</strong> included · ` +
+      `${matchedCount} match / ${createCount} new / ${skipCount} skipped`;
+  }
+  const totalsDiv = document.querySelector(".po-staging-footer .totals");
+  if (totalsDiv) {
+    totalsDiv.innerHTML =
+      `Included: <strong>${included.length}</strong> lines · ` +
+      `<strong>${totalQty}</strong> units · ` +
+      `<strong>${money(totalValue)}</strong>`;
+  }
+}
+
+// Update just one row's visible Total $ cell (after qty or unit cost change)
+function updatePOStagingRowTotal(rowIndex) {
+  const row = currentPOImport && currentPOImport.lines[rowIndex];
+  if (!row) return;
+  const tr = document.querySelector(`tr[data-po-line="${rowIndex}"]`);
+  if (!tr) return;
+  const totalCell = tr.querySelectorAll(".col-cost")[1]; // second col-cost = Total $
+  if (totalCell) totalCell.innerHTML = `<strong>${money(row.totalCost)}</strong>`;
+}
+
+// Re-render only the action-UI cell of one row (when user flips Match/Create/Skip).
+// Avoids full-table rebuild so scroll position stays put.
+function rerenderPOStagingRowAction(rowIndex) {
+  const row = currentPOImport && currentPOImport.lines[rowIndex];
+  if (!row) return;
+  const tr = document.querySelector(`tr[data-po-line="${rowIndex}"]`);
+  if (!tr) return;
+  const matchCell = tr.querySelector(".col-match");
+  if (!matchCell) return;
+
+  // Rebuild just this cell's inner contents, keeping the <td> itself
+  const rankedParts = rankedPartsForLine(row.description, row.color);
+  const matchOptions = rankedParts.map(p =>
+    `<option value="${escapeHtml(p.id)}"${p.id === row.matchedPartId ? " selected" : ""}>${escapeHtml(p.name)}${p.rackingType ? ` [${escapeHtml(p.rackingType)}]` : ""}</option>`
+  ).join("");
+  const rackingTypes = [...new Set((adminState.parts || []).map(p => p.rackingType).filter(Boolean))].sort();
+  const rtOptions = rackingTypes.map(t =>
+    `<option value="${escapeHtml(t)}"${t === row.newPartRackingType ? " selected" : ""}>${escapeHtml(t)}</option>`
+  ).join("");
+
+  let actionUI = "";
+  if (row.matchAction === "match") {
+    actionUI = `<select class="po-row-matched-part"><option value="">— Pick existing part —</option>${matchOptions}</select>`;
+  } else if (row.matchAction === "create") {
+    actionUI = `
+      <div class="po-new-part-inline">
+        <div class="pnf-row">
+          <label>Type:
+            <select class="po-row-new-type"><option value="">—</option>${rtOptions}</select>
+          </label>
+          <label style="flex:1;">Name:
+            <input type="text" class="po-row-new-name" value="${escapeHtml(row.newPartName)}">
+          </label>
+        </div>
+      </div>`;
+  } else {
+    actionUI = `<span class="muted" style="font-size:11px;">Line will be skipped.</span>`;
+  }
+
+  matchCell.innerHTML = `
+    <select class="po-row-action" style="width:100%;margin-bottom:4px;">
+      <option value="match"${row.matchAction === "match" ? " selected" : ""}>Match existing part</option>
+      <option value="create"${row.matchAction === "create" ? " selected" : ""}>+ Create new part</option>
+      <option value="skip"${row.matchAction === "skip" ? " selected" : ""}>Skip this line</option>
+    </select>
+    ${actionUI}
+  `;
+
+  // Rewire the sub-controls of this cell
+  wirePOStagingRowActionCell(matchCell, rowIndex);
+}
+
+// Wire up just the action dropdown + its sub-widgets for one row
+function wirePOStagingRowActionCell(matchCell, rowIndex) {
+  const row = currentPOImport.lines[rowIndex];
+  const actionSel = matchCell.querySelector(".po-row-action");
+  if (actionSel) actionSel.addEventListener("change", e => {
+    row.matchAction = e.target.value;
+    rerenderPOStagingRowAction(rowIndex); // in-place, no scroll loss
+    updatePOStagingTotals();
+  });
+  const matchSel = matchCell.querySelector(".po-row-matched-part");
+  if (matchSel) matchSel.addEventListener("change", e => {
+    row.matchedPartId = e.target.value;
+    const picked = adminState.parts.find(p => p.id === e.target.value);
+    if (picked) row.newPartRackingType = picked.rackingType || "";
+  });
+  const typeSel = matchCell.querySelector(".po-row-new-type");
+  if (typeSel) typeSel.addEventListener("change", e => {
+    row.newPartRackingType = e.target.value;
+  });
+  const nameInp = matchCell.querySelector(".po-row-new-name");
+  if (nameInp) nameInp.addEventListener("input", e => {
+    row.newPartName = e.target.value;
+  });
+}
+
 function wirePOStagingEvents() {
   const host = qs("poImportStaging");
   if (!host) return;
 
   qs("poStageSelectAll").addEventListener("click", () => {
     currentPOImport.lines.forEach(l => l.include = true);
-    renderPOStaging();
+    // Toggle row classes in place + sync checkboxes + recompute totals (no full rerender)
+    host.querySelectorAll("tr[data-po-line]").forEach(tr => {
+      tr.classList.remove("excluded");
+      const cb = tr.querySelector(".po-row-include");
+      if (cb) cb.checked = true;
+    });
+    updatePOStagingTotals();
   });
   qs("poStageSelectNone").addEventListener("click", () => {
     currentPOImport.lines.forEach(l => l.include = false);
-    renderPOStaging();
+    host.querySelectorAll("tr[data-po-line]").forEach(tr => {
+      tr.classList.add("excluded");
+      const cb = tr.querySelector(".po-row-include");
+      if (cb) cb.checked = false;
+    });
+    updatePOStagingTotals();
   });
   qs("poStageCancel").addEventListener("click", () => {
     if (confirm("Cancel this import? Nothing will be saved.")) resetPOImport(true);
@@ -3479,39 +3630,28 @@ function wirePOStagingEvents() {
 
     tr.querySelector(".po-row-include").addEventListener("change", e => {
       row.include = e.target.checked;
-      renderPOStaging();
+      tr.classList.toggle("excluded", !row.include);
+      updatePOStagingTotals();
     });
     tr.querySelector(".po-row-qty").addEventListener("input", e => {
       row.qty = Number(e.target.value) || 0;
       row.totalCost = +(row.unitCost * row.qty).toFixed(2);
-      renderPOStaging();
+      updatePOStagingRowTotal(i);
+      updatePOStagingTotals();
     });
     tr.querySelector(".po-row-unit-cost").addEventListener("input", e => {
       row.unitCost = Number(e.target.value) || 0;
       row.totalCost = +(row.unitCost * row.qty).toFixed(2);
-      renderPOStaging();
+      updatePOStagingRowTotal(i);
+      updatePOStagingTotals();
     });
     tr.querySelector(".po-row-store").addEventListener("input", e => {
       row.store = e.target.value;
     });
-    tr.querySelector(".po-row-action").addEventListener("change", e => {
-      row.matchAction = e.target.value;
-      renderPOStaging();
-    });
-    const matchSel = tr.querySelector(".po-row-matched-part");
-    if (matchSel) matchSel.addEventListener("change", e => {
-      row.matchedPartId = e.target.value;
-      const picked = adminState.parts.find(p => p.id === e.target.value);
-      if (picked) row.newPartRackingType = picked.rackingType || "";
-    });
-    const typeSel = tr.querySelector(".po-row-new-type");
-    if (typeSel) typeSel.addEventListener("change", e => {
-      row.newPartRackingType = e.target.value;
-    });
-    const nameInp = tr.querySelector(".po-row-new-name");
-    if (nameInp) nameInp.addEventListener("input", e => {
-      row.newPartName = e.target.value;
-    });
+
+    // Action-cell wiring (dropdown + whatever sub-UI it shows) is extracted so
+    // that flipping Match/Create/Skip only rebuilds this one cell, not the whole row.
+    wirePOStagingRowActionCell(tr.querySelector(".col-match"), i);
   });
 }
 
