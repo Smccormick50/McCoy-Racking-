@@ -89,7 +89,11 @@ async function recordAudit(action, target, details) {
 function attachAdminListeners() {
   db.collection("parts").onSnapshot(snap => {
     adminState.parts = [];
-    snap.forEach(d => adminState.parts.push(d.data()));
+    // Always carry the Firestore doc id as `id`, even if the document body
+    // didn't include it (PO-imported parts don't). Manually-added parts
+    // happen to also store `id` inside the doc; d.data().id will match d.id
+    // for those, so the spread order below keeps everything consistent.
+    snap.forEach(d => adminState.parts.push({ ...d.data(), id: d.id }));
     adminState.parts.sort((a, b) => {
       const an = Number((a.id || "").replace("part-", "")) || 0;
       const bn = Number((b.id || "").replace("part-", "")) || 0;
@@ -3785,6 +3789,7 @@ async function commitPOReceipt() {
         const l = createLines[i];
         const partRef = createPartRefs[i];
         tx.set(partRef, {
+          id: partRef.id,  // mirror the doc id into the body for consistency with manually-added parts
           name: l.newPartName.trim(),
           rackingType: l.newPartRackingType,
           startingQuantity: l.qty,
